@@ -1,0 +1,131 @@
+from google.colab import drive
+drive.mount('/content/drive')
+
+!pip install tensorflow keras face-recognition opencv-python keras-facenet facenet-pytorch
+
+import os
+import cv2
+import numpy as np
+from facenet_pytorch import MTCNN, InceptionResnetV1
+import torch
+from scipy.spatial.distance import cosine
+from PIL import Image
+from google.colab.patches import cv2_imshow
+
+# Function to convert images within a .tgz file to JPG format
+def convert_tgz_to_jpg(tgz_file_path, output_dir):
+    """
+    Converts images within a .tgz file to JPG format.
+    Args:
+        tgz_file_path: Path to the .tgz file.
+        output_dir: Directory to save the extracted JPG images.
+    """
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    try:
+        with tarfile.open(tgz_file_path, 'r:gz') as tar:
+            for member in tar.getmembers():
+                if member.isfile() and member.name.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.gif')):
+                    try:
+                        f = tar.extractfile(member)
+                        image = Image.open(f)
+                        image_rgb = image.convert("RGB")  # Ensure 3 channels
+                        output_file_path = os.path.join(output_dir, os.path.splitext(os.path.basename(member.name))[0] + ".jpg")
+                        image_rgb.save(output_file_path, "JPEG")
+                        print(f"Converted: {member.name} to {output_file_path}")
+                    except Exception as e:
+                        print(f"Error processing {member.name}: {e}")
+    except FileNotFoundError:
+        print(f"Error: .tgz file not found at {tgz_file_path}")
+    except tarfile.ReadError:
+        print(f"Error: Invalid .tgz file at {tgz_file_path}")
+
+# Paths for the dataset
+tgz_file_path = '/content/lfwpeople_faces/lfw-funneled.tgz'
+output_directory = '/content/lfwpeople_faces/images'
+convert_tgz_to_jpg(tgz_file_path, output_directory)
+
+# Initialize MTCNN (face detection) and InceptionResnetV1 (face embedding)
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+mtcnn = MTCNN(keep_all=True, device=device)
+model = InceptionResnetV1(pretrained='vggface2').to(device)
+
+# Freeze all layers initially
+for param in model.parameters():
+    param.requires_grad = False
+
+# Unfreeze the last few layers for fine-tuning
+for param in model.block8.parameters():
+    param.requires_grad = True
+for param in model.last_linear.parameters():
+    param.requires_grad = True
+
+# Define optimizer and loss function
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5, weight_decay=1e-4)
+criterion = torch.nn.MSELoss()  # Using MSE loss for embeddings fine-tuning
+scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.5)
+
+# Function to detect faces and draw bounding boxes
+def detect_and_draw_faces(image_path):
+    """
+    Detect faces in an image and draw bounding boxes.
+    """
+    img = cv2.imread(image_path)
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    detection_results = mtcnn.detect(img_rgb, landmarks=True)
+    if detection_results is not None:
+        boxes, probs, landmarks = detection_results
+        if boxes is not None:
+            for box in boxes:
+                cv2.rectangle(img, (int(box[0]), int(box[1])), (int(box[2]), int(box[3])), (0, 255, 0), 2)
+            cv2_imshow(img)  # Display image with bounding boxes
+            cv2.waitKey(0)
+            cv2.destroyAllWindows()
+        else:
+            print("No faces detected.")
+
+# Function to extract face embeddings from an image
+def get_face_embeddings(image_path):
+    """
+    Extracts face embeddings from an image.
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        print(f"Error: Could not read image at {image_path}")
+        return []
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    faces = mtcnn(img_rgb)
+    embeddings = []
+    if faces is not None:
+        for face in faces:
+            face = face.unsqueeze(0).to(device)
+            embedding = model(face)
+            embeddings.append(embedding)
+    return embeddings
+
+# Function to compare two face embeddings using cosine similarity
+def compare_faces(embedding1, embedding2, threshold=0.6):
+    """
+    Compares two face embeddings using cosine similarity.
+    """
+    embedding1 = embedding1.detach().cpu().numpy().flatten()  # Flatten the tensor
+    embedding2 = embedding2.detach().cpu().numpy().flatten()  # Flatten the tensor
+    distance = cosine(embedding1, embedding2)
+    print(f"Cosine Distance: {distance}")
+    return distance < threshold
+
+# Function to process a list of images and extract their embeddings
+def process_multiple_images(image_paths):
+    """
+    Process a list of images and extract their embeddings.
+    """
+    embeddings_list = []
+    for image_path in image_paths:
+        embeddings = get_face_embeddings(image_path)
+        embeddings_list.append(embeddings)
+    return embeddings_list
+
+# Example usage
+image_path = '/content/lfwpeople_faces/images/AJ_Cook_0001.jpg'
+detect_and_draw_faces(image_path)
+embeddings = get_face_embeddings(image_path)
